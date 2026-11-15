@@ -1,0 +1,23 @@
+# overhangd serving DeepSeek-V4.1-Flash, Pure Tenstorrent 8x Wormhole B0 (1x8 ring, one slot).
+#
+#   cd daemon && ./target/release/overhangd --config overhangd.dsv41.toml
+#
+# Spawns engines/tt_dsv41.sh -> mk/harness/tools/tt_run.sh --store dsv41/tt/serve.py
+# with Swift CED fast prefill (DSV41_MAX_CTX=1048576 full 1M native context, elastic KV arena),
+# 2-tier RAM/NVMe persistent prefix KV cache, and shared Unix socket (<overhang>/tmp/overhang_tt_engine.sock) so
+# engines/openai_server.py (127.0.0.1:8000/v1) can attach simultaneously with 0 reload.
+
+engine_bin = "../engines/tt_dsv41.sh"
+engine_cmd = "../engines/tt_dsv41.sh"
+model_dir = "$HOME/.cache/huggingface/hub/models--deepseek-ai--DeepSeek-V4.1-Flash/snapshots/dba1be0a40aa45a94ad051997016db3960a90277"
+tokenizer = "$HOME/.cache/huggingface/hub/models--deepseek-ai--DeepSeek-V4.1-Flash/snapshots/dba1be0a40aa45a94ad051997016db3960a90277/tokenizer.json"
+qcache = 96
+port = 11545
+
+max_batch = 1
+max_queue = 16
+request_timeout_s = 7200
+ready_timeout_s = 3600
+
+[engines]
+deepseek_v41 = "../engines/tt_dsv41.sh"

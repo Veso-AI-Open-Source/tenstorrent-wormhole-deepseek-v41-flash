@@ -1,5 +1,5 @@
-"""MoE on the mesh. The router matmul runs on the device. Softplus, sqrt, top-6, and the weights run on the
-host, because the host has to page the chosen experts in anyway ("stream the six"). Experts are TP-8: w1/w3 column-parallel
+"""MoE on the mesh, v0. Router math on device; WHICH experts is read back by the host because the host
+has to page their weights in anyway ("stream the six"). Experts are TP-8: w1/w3 column-parallel
 (2304 -> 288 per chip), w2 row-parallel, one all-reduce for routed + shared together.
 
 Reference: model.py Gate / Expert / MoE. Scores = sqrt(softplus(x @ Wg)); the bias picks experts but
@@ -9,8 +9,21 @@ does not weight them; weights renormalize over the chosen six and scale by 1.5; 
 import numpy as np
 import torch
 import ttnn
-from mesh import to_dev, shard, rep, mm, chip
-from attn import all_reduce_sum
+from mesh import to_dev, shard, rep, mm, mm1, chip
+from attn import all_reduce_sum, all_reduce_small
+import os as _os
+import mesh as _mesh
+
+MOE_AR = _os.environ.get("MK_MOE_AR", "0") == "1"
+_mesh.MOE_AR = True if MOE_AR else None                       # units.json probe (mesh.MOE_AR)
+
+
+def moe_reduce(x):
+    """The decode MoE's row-parallel combine. MK_MOE_AR=1 folds a one-row x to [1,1,32,W/32] first (attn.all_reduce_small:
+    5 tiles on the fabric instead of 160 one-row tiles, the same eight values summed per element)."""
+    if MOE_AR and x.shape[1] == 1 and x.shape[2] == 1 and x.shape[3] % 32 == 0:
+        return all_reduce_small(x)
+    return all_reduce_sum(x)
 
 TOPK, NEXP, LIMIT, ROUTE_SCALE = 6, 384, 10.0, 1.5
 
@@ -39,6 +52,16 @@ class Slots:
     concatenated 6-expert buffers `cat` for zero-concat 3-matmul traced decode."""
     def __init__(self, dev, dtype):
         z = lambda a, b, how: to_dev(dev, torch.zeros(1, 1, a, b), shard(dev, how), dtype)
+        if _os.environ.get("MK_MX", "0") == "1":
+            sl0 = {"w1": z(5120, 2304, 3), "w3": z(5120, 2304, 3), "w2": z(2304, 5120, 2)}
+            sl0["addrs"] = (int(sl0["w1"].buffer_address()), int(sl0["w3"].buffer_address()), int(sl0["w2"].buffer_address()))
+            self.s = [sl0] * TOPK
+            if dtype == ttnn.bfloat4_b:
+                self.cat = {"w1": z(5120, TOPK * 2304, 3), "w3": z(5120, TOPK * 2304, 3), "w2": z(TOPK * 2304, 5120, 2)}
+                self.cat["addrs"] = [int(self.cat["w1"].buffer_address()), int(self.cat["w3"].buffer_address()), int(self.cat["w2"].buffer_address())]
+            else:
+                self.cat = None
+            return
         self.s = [{"w1": z(5120, 2304, 3), "w3": z(5120, 2304, 3), "w2": z(2304, 5120, 2)} for _ in range(TOPK)]
         for sl in self.s:
             sl["addrs"] = (int(sl["w1"].buffer_address()), int(sl["w3"].buffer_address()), int(sl["w2"].buffer_address()))
@@ -93,23 +116,46 @@ class ExpertPool:
             out.append(slot[sid])
         return out
 
+    def close(self):
+        for sl in self.slot:
+            for pj in ("w1", "w3", "w2"):
+                if pj in sl and sl[pj] is not None:
+                    ttnn.deallocate(sl[pj])
+                    sl[pj] = None
+        self.slot.clear()
+        self.where.clear()
+        self.lru.clear()
+
 
 class MoE:
-    def __init__(self, dev, w, slots: Slots = None, slot_dtype=ttnn.bfloat8_b, slot_cat=None):
-        self.dev, self.w, self.slot_cat = dev, w, slot_cat
+    def __init__(self, dev, w, slots: Slots = None, slot_dtype=ttnn.bfloat8_b, slot_cat=None, L=None, tap=None):
+        self.dev, self.w, self.slot_cat, self.L, self.tap = dev, w, slot_cat, L, tap
+        self.next_gate_w32 = None
         self.bias = w["gate_bias"].float()                                              # [384] host
         slot_obj = slots or Slots(dev, slot_dtype)
         self.slots = slot_obj.s
         self.cat = slot_obj.cat
-        self.fmt = "bfp4" if self.cat["w1"].dtype == ttnn.bfloat4_b else "bfp8"
+        self.fmt = "bfp4" if self.slots[0]["w1"].dtype == ttnn.bfloat4_b else "bfp8"
         self.sh_w13 = ttnn.concat([w["sh_w1"], w["sh_w3"]], dim=3)                      # [1,1,5120,576] per chip
+        if _os.environ.get("MK_MX", "0") == "1":
+            ttnn.deallocate(w["sh_w1"])
+            ttnn.deallocate(w["sh_w3"])
+            w["sh_w1"] = w["sh_w3"] = None
 
     # ---- router
     def scores(self, x):
         """x [1,1,s,5120] -> x @ Wg [1,1,s,384] float32 on device (softplus+sqrt applied on host in pick())."""
         # ROUTER IN FLOAT32. Measured on real activations: bf16 picks a different six on 7% of tokens
         # (the 6th/7th biased scores differ by as little as 1e-4), float32 on 1%. 2M weights: free.
-        return mm(ttnn.typecast(x, ttnn.float32), self.w["gate_w32"])
+        x32 = ttnn.typecast(x, ttnn.float32)
+        sc = mm(x32, self.w["gate_w32"])
+        s = int(x.shape[2])
+        if 1 < s <= 7 and self.tap is not None and getattr(self.tap, "vpred_on", False):
+            if self.next_gate_w32 is not None and self.L is not None:
+                self.tap._set_pred(sc, int(self.L) + 1, mm(x32, self.next_gate_w32))
+            else:
+                self.tap._clear_pred()
+        return sc
 
     def route(self, x, image_mask=None):
         """Device scores -> host picks the six (index selection) -> (idx [s,6], weights [s,6]).
@@ -121,6 +167,13 @@ class MoE:
         sc = torch.nn.functional.softplus(ttnn.to_torch(ttnn.get_device_tensors(scores_host)[0]).float()[0, 0]).sqrt()
         bias = self.bias if image_mask is None else torch.where(image_mask[:, None], self.w["gate_bias_vl"].float(), self.bias)
         idx = (sc + bias).topk(TOPK, dim=-1).indices
+        wt = sc.gather(1, idx)
+        return idx, wt / (wt.sum(-1, keepdim=True) + 1e-20) * ROUTE_SCALE, sc
+
+    def pick_scores(self, raw):
+        """Same math as pick_from_host, on raw scores [384] or [s, 384] that already reached the host."""
+        sc = torch.nn.functional.softplus(raw.view(-1, NEXP)).sqrt()
+        idx = (sc + self.bias).topk(TOPK, dim=-1).indices
         wt = sc.gather(1, idx)
         return idx, wt / (wt.sum(-1, keepdim=True) + 1e-20) * ROUTE_SCALE, sc
 
@@ -139,7 +192,15 @@ class MoE:
         return mm(h, e["w2"])                                                           # partial (row-parallel)
 
     def shared(self, x):
-        return self._ffn(x, {"w1": self.w["sh_w1"], "w3": self.w["sh_w3"], "w2": self.w["sh_w2"]})
+        if self.w.get("sh_w1") is None:
+            gu = mm(x, self.sh_w13)
+            g = ttnn.clamp(gu[:, :, :, :288], max=LIMIT)
+            u = ttnn.clamp(gu[:, :, :, 288:], min=-LIMIT, max=LIMIT)
+            ttnn.deallocate(gu)
+            return mm1(ttnn.mul(ttnn.silu(g), u), self.w["sh_w2"], "sh_w2")
+        g = ttnn.clamp(mm1(x, self.w["sh_w1"], "sh_w1"), max=LIMIT)
+        u = ttnn.clamp(mm1(x, self.w["sh_w3"], "sh_w3"), min=-LIMIT, max=LIMIT)
+        return mm1(ttnn.mul(ttnn.silu(g), u), self.w["sh_w2"], "sh_w2")
 
     def stream(self, slot, host_e, cq_id=0):
         for pj in ("w1", "w3", "w2"):
@@ -159,7 +220,7 @@ class MoE:
                 u = mm(x, w3_cat)                                                          # [1,1,1,1728]
                 gu_sh = mm(x, self.sh_w13)                                                 # [1,1,1,576]
                 h_routed, h_sh = slot_cat.swiglu_from_ctrl(g, u, gu_sh)
-                return all_reduce_sum(ttnn.add(mm(h_sh, self.w["sh_w2"]), mm(h_routed, w2_cat)))
+                return moe_reduce(ttnn.add(mm(h_sh, self.w["sh_w2"]), mm(h_routed, w2_cat)))
         else:
             if slots is None:
                 for k in range(TOPK):
@@ -175,9 +236,9 @@ class MoE:
             wts_dev = to_dev(self.dev, torch.as_tensor(wts, dtype=torch.float32).repeat_interleave(288).view(1, 1, 1, TOPK * 288))
         elif wts_dev.shape[1] == TOPK:
             h = ttnn.reshape(ttnn.mul(ttnn.reshape(h, (1, TOPK, 1, 288)), wts_dev), (1, 1, 1, TOPK * 288))
-            return all_reduce_sum(ttnn.add(self.shared(x), mm(h, w2_cat)))
+            return moe_reduce(ttnn.add(self.shared(x), mm(h, w2_cat)))
         h = ttnn.mul(h, wts_dev)
-        return all_reduce_sum(ttnn.add(self.shared(x), mm(h, w2_cat)))
+        return moe_reduce(ttnn.add(self.shared(x), mm(h, w2_cat)))
 
     def prefill_batched(self, x, idx, wt, layer, pool, get_host, C=None):
         """Whole-layer batched MoE for prefill. x [1,1,s,5120]; idx/wt [s,6] (host).
@@ -198,6 +259,80 @@ class MoE:
         used = torch.nonzero(counts).flatten().tolist()
         slots = dict(zip(used, pool.ensure([(layer, e) for e in used], get_host)))
         return self._batched(x, idx, wt, counts, C, lambda e: slots[e]), {"C": C, "max_tokens_one_expert": int(counts.max()), "used": len(used)}
+
+    def prefill_chunked(self, x, idx, wt, layer, pool, get_host, C=None):
+        """Chunked batched MoE for prefill using a compact transient ExpertPool (e.g. 64 slots = 25 MB/bank in bfp8,
+        13 MB/bank in bfp4) so MK_MX=1 can keep ~4,000+ MX slots resident without OOMing on 4K-36K+ prefill."""
+        s, d, E = x.shape[2], x.shape[3], NEXP
+        if s <= 8 and self.slot_cat is not None and self.cat is not None and pool.n >= 48:
+            return self.verify_batched(x, idx, wt, layer, pool, get_host), {"C": 1, "max_tokens_one_expert": s, "used": int(idx.unique().numel())}
+        if C is None:
+            C = 32
+            while C * 64 < s:
+                C *= 2
+        idx_flat = idx.flatten().to(torch.long)
+        wt_flat = wt.float().flatten()
+        counts = torch.bincount(idx_flat, minlength=E)
+        used = torch.nonzero(counts).flatten().tolist()
+        if hasattr(get_host, "__self__") and hasattr(get_host.__self__, "ensure_packed_many"):
+            get_host.__self__.ensure_packed_many([(layer, e) for e in used])
+        acc = self.shared(x)
+        u32 = lambda t: ttnn.from_torch(t.view(1, -1), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.dev, mesh_mapper=rep(self.dev))
+        x_2d = ttnn.reshape(x, (s, d))
+        for g0 in range(0, len(used), pool.n):
+            u_chunk = used[g0 : g0 + pool.n]
+            slots = dict(zip(u_chunk, pool.ensure([(layer, e) for e in u_chunk], get_host)))
+            in_chunk = torch.zeros(E, dtype=torch.bool)
+            in_chunk[u_chunk] = True
+            sel_p = torch.nonzero(in_chunk[idx_flat]).flatten()
+            exp_sel = idx_flat[sel_p]
+            ord_sel = torch.argsort(exp_sel, stable=True)
+            p_sorted = sel_p[ord_sel]
+            e_sorted = exp_sel[ord_sel]
+            loc_map = torch.zeros(E, dtype=torch.long)
+            loc_map[u_chunk] = torch.arange(len(u_chunk))
+            loc_e = loc_map[e_sorted]
+            c_loc = torch.bincount(loc_e, minlength=len(u_chunk))
+            nb = (c_loc + C - 1) // C
+            first = torch.cumsum(nb, 0) - nb
+            NB = int(-(-max(1, int(nb.sum())) // 8) * 8)
+            owner_idx = torch.repeat_interleave(torch.arange(len(u_chunk)), nb).tolist()
+            owner_idx += [owner_idx[-1]] * (NB - len(owner_idx))
+            owner = [slots[u_chunk[i]] for i in owner_idx]
+            rank = torch.arange(len(p_sorted)) - torch.repeat_interleave(torch.cumsum(c_loc, 0) - c_loc, c_loc)
+            row = first[loc_e] * C + rank
+            bucket = torch.zeros(NB * C, dtype=torch.int32)
+            bucket[row] = (p_sorted // TOPK).to(torch.int32)
+            back = torch.zeros(s * TOPK, dtype=torch.int32)
+            back[p_sorted] = row.to(torch.int32)
+            w_chunk = torch.zeros(s * TOPK, dtype=torch.float32)
+            w_chunk[p_sorted] = wt_flat[p_sorted]
+            b_dev = u32(bucket)
+            xe = ttnn.reshape(ttnn.embedding(b_dev, x_2d), (1, NB, C, d))
+            ttnn.deallocate(b_dev)
+            cat = lambda pj: ttnn.concat([sl[pj] for sl in owner], dim=1)
+            W = cat("w1"); g = ttnn.clamp(mm(xe, W), max=LIMIT); ttnn.deallocate(W)
+            W = cat("w3"); u = ttnn.clamp(mm(xe, W), min=-LIMIT, max=LIMIT); ttnn.deallocate(W); ttnn.deallocate(xe)
+            W2 = cat("w2"); y = mm(ttnn.mul(ttnn.silu(g), u), W2)
+            for t in (W2, g, u):
+                ttnn.deallocate(t)
+            back_kt = back.view(s, TOPK).T.contiguous().flatten()
+            bk_dev = u32(back_kt)
+            y6 = ttnn.reshape(ttnn.embedding(bk_dev, ttnn.reshape(y, (NB * C, d))), (1, TOPK, s, d))
+            ttnn.deallocate(bk_dev); ttnn.deallocate(y)
+            w_dev = to_dev(self.dev, w_chunk.view(s, TOPK).T.contiguous().view(1, TOPK, s, 1))
+            ttnn.mul(y6, w_dev, output_tensor=y6)
+            ttnn.deallocate(w_dev)
+            part = ttnn.sum(y6, dim=1, keepdim=True)
+            ttnn.deallocate(y6)
+            acc_next = ttnn.add(acc, part)
+            ttnn.deallocate(acc); ttnn.deallocate(part)
+            acc = acc_next
+        if x_2d is not x:
+            ttnn.deallocate(x_2d)
+        out = all_reduce_sum(acc)
+        ttnn.deallocate(acc)
+        return out, {"C": C, "max_tokens_one_expert": int(counts.max()), "used": len(used)}
 
     def verify_batched(self, x, idx, wt, layer, pool, get_host, prof=None, gu_sh=None):
         """Multi-token continuation (DSpark verify, s <= 32): the same batched dispatch over the pool's LRU

@@ -1,0 +1,24 @@
+# Overhang daemon configuration — DeepSeek-V4.1-Flash MK41 Pure-TT Engine (1x8 Wormhole B0).
+#
+#   cd daemon && ./target/release/overhangd --config overhangd.mk41.toml
+#
+# Spawns engines/tt_mk41.sh -> mk/harness/tools/tt_run.sh --store mk/engine/serve/serve_loop.py
+# with Swift CED fast prefill (MK_SERVE_MAX_CTX=1048576 full 1M native context, elastic KV arena),
+# 2-tier RAM/NVMe persistent prefix KV cache, idle <= 0.35s fabric heartbeat, and shared Unix socket
+# (<overhang>/tmp/overhang_tt_engine.sock) for simultaneous OpenAI SSE serving on :8000/v1.
+
+engine_bin = "../engines/tt_mk41.sh"
+engine_cmd = "../engines/tt_mk41.sh"
+
+model_dir  = "$HOME/.cache/huggingface/hub/models--deepseek-ai--DeepSeek-V4.1-Flash/snapshots/dba1be0a40aa45a94ad051997016db3960a90277"
+tokenizer  = "$HOME/.cache/huggingface/hub/models--deepseek-ai--DeepSeek-V4.1-Flash/snapshots/dba1be0a40aa45a94ad051997016db3960a90277/tokenizer.json"
+qcache     = 96
+port       = 11545
+
+max_batch  = 1
+max_queue  = 16
+request_timeout_s = 7200
+ready_timeout_s = 3600
+
+[engines]
+deepseek_v41 = "../engines/tt_mk41.sh"

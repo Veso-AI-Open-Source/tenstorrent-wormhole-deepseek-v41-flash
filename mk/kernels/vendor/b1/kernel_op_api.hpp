@@ -1,0 +1,40 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+// SPDX-License-Identifier: Apache-2.0
+// VENDORED for mk41 (stage k01_census_sim) from tt-metal v0.81 (e5b49d7b)
+//   models/demos/deepseek_v3_b1/unified_kernels/kernel_op_api.hpp -- VERBATIM below this header (arch-neutral; builds for WH,
+//   checked by mk/kernels/census/run_census.py vendor_b1 kernel). Do not edit: adapt in a separate header.
+
+#pragma once
+
+// ============================================================================
+// Core type detection - constexpr bools for use with constexpr if
+// ============================================================================
+#if defined(COMPILE_FOR_NCRISC)
+inline constexpr bool is_ncrisc = true;
+inline constexpr bool is_brisc = false;
+inline constexpr bool is_trisc = false;
+#include "api/debug/kernel_profiler.hpp"
+#elif defined(COMPILE_FOR_BRISC)
+inline constexpr bool is_ncrisc = false;
+inline constexpr bool is_brisc = true;
+inline constexpr bool is_trisc = false;
+#include "api/debug/kernel_profiler.hpp"
+#elif defined(COMPILE_FOR_TRISC)
+inline constexpr bool is_ncrisc = false;
+inline constexpr bool is_brisc = false;
+inline constexpr bool is_trisc = true;
+#include "api/debug/kernel_profiler.hpp"
+#include "api/compute/blank.h"
+#endif
+
+// ============================================================================
+// Type helper: Select type based on current core
+// Usage: using RTArgs = SelectByRISCV<ReaderArgs, WriterArgs, ComputeArgs>;
+// Note: ReaderConfigDescriptor -> NCRISC, WriterConfigDescriptor -> BRISC
+// ============================================================================
+namespace unified_kernels {
+
+template <typename Reader, typename Writer, typename Compute>
+using SelectByRISCV = std::conditional_t<is_ncrisc, Reader, std::conditional_t<is_brisc, Writer, Compute>>;
+
+}  // namespace unified_kernels

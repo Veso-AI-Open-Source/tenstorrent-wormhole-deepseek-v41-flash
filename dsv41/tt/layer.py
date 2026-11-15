@@ -17,12 +17,12 @@ def layer_mode(L):
 
 
 class Layer:
-    def __init__(self, dev, R, L, max_pos=4096, slots=None, sink_op=None, slot_cat=None):
-        self.dev, self.L, self.sink_op = dev, L, sink_op
+    def __init__(self, dev, R, L, max_pos=4096, slots=None, sink_op=None, slot_cat=None, tap=None):
+        self.dev, self.L, self.sink_op, self.tap = dev, L, sink_op, tap
         w = self.w = R.layer(L); p = f"layers.{L}"
         self.ratio, self.mode = layer_mode(L)
         self.attn = Attention(dev, w, max_pos=max_pos) if self.mode is None else CSA(dev, w, self.ratio, self.mode, max_pos=max_pos)
-        self.moe = MoE(dev, w, slots, slot_cat=slot_cat)
+        self.moe = MoE(dev, w, slots, slot_cat=slot_cat, L=L, tap=tap)
         self.hc_attn = MHC(dev, R.torch(f"{p}.hc_attn_fn"), w["hc_attn_base"], w["hc_attn_scale"], sink_op=sink_op)
         self.hc_ffn = MHC(dev, R.torch(f"{p}.hc_ffn_fn"), w["hc_ffn_base"], w["hc_ffn_scale"], sink_op=sink_op)
 
@@ -44,13 +44,15 @@ class Layer:
         idx, wt, _ = self.moe.route(h, image_mask)
         if pool is not None and pool.n >= 384:
             h, self.moe_stats = self.moe.prefill_batched(h, idx, wt, self.L, pool, get_expert)
+        elif pool is not None and pool.n >= 12:
+            h, self.moe_stats = self.moe.prefill_chunked(h, idx, wt, self.L, pool, get_expert)
         else:
             if hasattr(get_expert, "__self__") and hasattr(get_expert.__self__, "ensure_packed_many"):
                 get_expert.__self__.ensure_packed_many([(self.L, int(e)) for e in idx.unique().tolist()])
             h = self.moe.prefill(h, idx, wt, lambda e: get_expert(self.L, e))
         return MHC.post(h, x, f_post, f_comb), f_pre
 
-    def decode_multi(self, x, pre_mix, pos, shared, get_expert, ctxm, pool, want_mh=False, prof=None):
+    def decode_multi(self, x, pre_mix, pos, shared, get_expert, ctxm, pool, want_mh=False, prof=None, mx=None):
         """s tokens at pos.. through the decode semantics with in-place state (DSpark verify). Returns
         (x_out, next pre_mix, main_hidden [1,1,s,d] or None). prof: dev dict of per-component seconds (adds syncs)."""
         import time
@@ -69,13 +71,26 @@ class Layer:
             x, h_pre, ms = self.sink_op.post_pre_ms(h, x, a_post, a_comb, a_pre)
             h = rms_norm(h_pre, self.w["ffn_norm"]); tick("mhc+norm")
             sc_dev = self.moe.scores(h)
-            sc_host = ttnn.from_device(sc_dev)
+            s_rows = int(x.shape[2])
+            use_tap = self.tap is not None and hasattr(self.tap, "run_multi") and s_rows <= 8
+            if use_tap:
+                self.tap.run_multi(sc_dev, s_rows)
+            else:
+                sc_host = ttnn.from_device(sc_dev)
             f_pre, f_post, f_comb = self.hc_ffn.mixes(x, ms=ms)
-            gu_sh = mm(h, self.moe.sh_w13)
+            gu_sh = mm(h, self.moe.sh_w13) if pool is not None else None
             if want_mh: mh = ttnn.mean(x_in, dim=1, keepdim=True)
             tick("mhc+norm")
-            idx, wt, _ = self.moe.pick_from_host(sc_host); tick("router")
-            h = self.moe.verify_batched(h, idx, wt, self.L, pool, get_expert, prof=prof, gu_sh=gu_sh); tick("moe compute")
+            if use_tap:
+                idx, wt, _ = self.moe.pick_scores(self.tap.read_multi(s_rows))
+                ttnn.deallocate(sc_dev)
+            else:
+                idx, wt, _ = self.moe.pick_from_host(sc_host)
+            tick("router")
+            if pool is None and mx is not None:
+                h = mx.verify_moe(h, self.moe, self.L, idx, wt, prof=prof); tick("moe compute")
+            else:
+                h = self.moe.verify_batched(h, idx, wt, self.L, pool, get_expert, prof=prof, gu_sh=gu_sh); tick("moe compute")
             out = self.sink_op.post_only(h, x, f_post, f_comb); tick("mhc+norm")
             return out, f_pre, mh
         a_pre, a_post, a_comb = self.hc_attn.mixes(x)
@@ -85,13 +100,16 @@ class Layer:
         f_pre, f_post, f_comb = self.hc_ffn.mixes(x)
         h = self._sub(x, a_pre, self.w["ffn_norm"]); tick("mhc+norm")
         idx, wt, _ = self.moe.route(h); tick("router")
-        h = self.moe.verify_batched(h, idx, wt, self.L, pool, get_expert, prof=prof); tick("moe compute")
+        if pool is None and mx is not None:
+            h = mx.verify_moe(h, self.moe, self.L, idx, wt, prof=prof); tick("moe compute")
+        else:
+            h = self.moe.verify_batched(h, idx, wt, self.L, pool, get_expert, prof=prof); tick("moe compute")
         out = MHC.post(h, x, f_post, f_comb); tick("mhc+norm")
         return out, f_pre, mh
 
-    def decode(self, x, pre_mix, pos, shared, get_expert, ctx=None, pool=None):
+    def decode(self, x, pre_mix, pos, shared, get_expert, ctx=None, pool=None, mx=None):
         """One token: x [1,4,1,d], pre_mix [1,4,1,1] -> (x_out, next pre_mix)."""
-        return self.decode_b(self.decode_a(x, pre_mix, pos, shared, ctx), get_expert, pool)
+        return self.decode_b(self.decode_a(x, pre_mix, pos, shared, ctx), get_expert, pool, mx=mx)
 
     # The step is split where the host must look: everything up to the router scores is pure device work with
     # no data-dependent shape or branch (decode_a: captured as a trace in s18), then the host picks the six
@@ -121,9 +139,12 @@ class Layer:
         if mh is not None: out["mh"] = mh
         return out
 
-    def decode_b(self, a, get_expert, pool=None):
+    def decode_b(self, a, get_expert, pool=None, mx=None):
         idx, wt, _ = self.moe.pick(a["sc"])
-        if pool is not None:
+        if pool is None and mx is not None:
+            mx.route(self.L, idx[0], wt[0])
+            h = mx.moe(a["h"], self.moe.shared(a["h"]), self.L)
+        elif pool is not None:
             h = self.moe.decode(a["h"], None, wt[0], slots=pool.ensure([(self.L, int(e)) for e in idx[0]], get_expert))
         else:
             h = self.moe.decode(a["h"], [get_expert(self.L, int(e)) for e in idx[0]], wt[0])

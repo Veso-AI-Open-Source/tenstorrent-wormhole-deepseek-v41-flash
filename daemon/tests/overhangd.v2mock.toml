@@ -1,0 +1,12 @@
+# overhangd test config: run against the PROTOCOL v2 python mock engine with
+# 32 slots. Usage (from daemon/):
+#   cargo run -- --config tests/overhangd.v2mock.toml
+#   python3 tests/concurrency_e2e.py -n 8 --max-tokens 12
+engine_cmd = "env MOCK_SLOTS=32 MOCK_DELAY=0.05 MOCK_NTOK=12 MOCK_VOCAB=9906,11,220,20,21,22 python3 tests/mock_engine.py"
+model_dir = "tests/fixtures/models/mock"
+tokenizer = "tests/fixtures/tokenizer.json"
+qcache = 96
+port = 11599
+max_batch = 32
+max_queue = 256
+request_timeout_s = 300

@@ -1,4 +1,4 @@
-// Host-side byte helpers for DeepSeek-V4.1-Flash: MXFP4 dequant and the tile packer, used by the expert store. Needs AVX-512.
+// Host-side byte helpers for the DeepSeek-V4.1-Flash ORACLE (test fixture, never the serving path).
 //   dequant_fp4:    MXFP4 [rows, cols/2] nibbles (LOW first) + E8M0 [rows, cols/32] -> float32 [rows, cols]
 //   bfp_roundtrip:  quantize float32 rows to a Tenstorrent-style block-float grid IN PLACE
 //                   (16 values share the max exponent; `mant_bits` magnitude bits + sign), so the oracle

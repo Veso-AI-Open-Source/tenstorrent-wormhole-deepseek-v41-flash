@@ -1,0 +1,194 @@
+{
+ "policy_vs_curves_pts": 0.0927,
+ "des_pred_ms_token": 23.859,
+ "_git": "a6ab960",
+ "policy_vs_curves_pts_pf0": 2e-05,
+ "policy_vs_curves_pts_pf2": 0.04242,
+ "policy_vs_curves_pts_pf3": 0.07482,
+ "des_canon_3960_pf2_ms": 25.612,
+ "des_canon_3960_pf3_ms": 25.904,
+ "des_canon_4300_pf2_ms": 23.859,
+ "des_canon_4300_pf3_ms": 24.074,
+ "des_c_policy_4300_pf2_ms": 24.089,
+ "des_c_policy_4300_pf3_ms": 24.218,
+ "des_measured_4300_pf2_ms": 23.859,
+ "des_measured_4300_pf3_ms": 24.074,
+ "hit_rate_4300_pf0": 0.871533,
+ "hit_rate_4300_pf2": 0.871109,
+ "hit_rate_4300_pf3": 0.870785,
+ "hit_or_promoted_4300_pf2": 0.894321,
+ "hit_or_promoted_4300_pf3": 0.905683,
+ "unit_fuzz": {
+  "configs": 1200,
+  "tokens": 240000,
+  "steps": 1084200,
+  "entries": 4446246,
+  "hits": 2790792,
+  "misses": 1543538,
+  "promotes": 654070,
+  "cancels": 797284,
+  "prefetches": 1451354,
+  "checks": 1324200,
+  "violations": 0,
+  "corrupt_tried": 15144,
+  "corrupt_caught": 15144,
+  "first_violation": 0,
+  "first_detail": 0,
+  "no_victim": 0
+ },
+ "unit_differential": {
+  "steps": 5050,
+  "mismatches": 0,
+  "first": null
+ },
+ "uniform_grid": {
+  "24": {
+   "curve_hit": 0.567381,
+   "policy_hit": 0.567381,
+   "diff_pts": 4.6e-05
+  },
+  "37": {
+   "curve_hit": 0.650844,
+   "policy_hit": 0.650844,
+   "diff_pts": 3.6e-05
+  },
+  "48": {
+   "curve_hit": 0.704625,
+   "policy_hit": 0.704625,
+   "diff_pts": 1.1e-05
+  },
+  "64": {
+   "curve_hit": 0.767509,
+   "policy_hit": 0.767509,
+   "diff_pts": 5e-06
+  },
+  "76": {
+   "curve_hit": 0.804069,
+   "policy_hit": 0.804069,
+   "diff_pts": 1e-06
+  },
+  "96": {
+   "curve_hit": 0.850216,
+   "policy_hit": 0.850216,
+   "diff_pts": 3.4e-05
+  },
+  "106": {
+   "curve_hit": 0.868216,
+   "policy_hit": 0.868216,
+   "diff_pts": 4e-05
+  },
+  "115": {
+   "curve_hit": 0.882142,
+   "policy_hit": 0.882142,
+   "diff_pts": 4.7e-05
+  },
+  "128": {
+   "curve_hit": 0.899514,
+   "policy_hit": 0.899514,
+   "diff_pts": 4.3e-05
+  }
+ },
+ "link_constants": {
+  "q01_slots": 4300,
+  "q02_present": 0,
+  "bw_gbps": 39.264,
+  "request_latency_ms": 0.06,
+  "job_overhead_ms": 0.05,
+  "host_event_rt_ms": 0.17242,
+  "design_canonical": {
+   "bw_gbps": 39.3,
+   "request_latency_ms": 0.06,
+   "job_overhead_ms": 0.05,
+   "host_event_rt_ms": 0.17242
+  }
+ },
+ "p6_predictors": {
+  "routes_4096": {
+   "pred1_top6_recall_mean": 0.6892,
+   "pred1_top6_recall_enc": 0.6181,
+   "pred1_top6_recall_dec": 0.7568,
+   "pred1_L0_recall": 0.4166,
+   "pred1_L14_recall": 0.3291,
+   "pred1_precision_by_top_p": {
+    "top1": 0.952,
+    "top2": 0.9148,
+    "top3": 0.8678,
+    "top6": 0.6892
+   },
+   "pred2_top6_recall_mean": 0.6077
+  },
+  "f1_short_52tok_39layers": {
+   "pre_moe_ffn_in": {
+    "top6_recall": 0.7039,
+    "enc_top6_recall": 0.6216,
+    "dec_top6_recall": 0.7821,
+    "top3_precision": 0.8803,
+    "top2_precision": 0.9243,
+    "lead_time_ms": 0.24,
+    "note": "pred1 at P19(L): gate(L+1) on ffn_in(L); full MoE(L)+Attn(L+1) lead time (0.24 ms), no extra norm/mix"
+   },
+   "post_moe_hc_ffn_pre": {
+    "top6_recall": 0.6978,
+    "enc_top6_recall": 0.6918,
+    "dec_top6_recall": 0.7035,
+    "top3_precision": 0.8766,
+    "top2_precision": 0.9241,
+    "lead_time_ms": 0.1,
+    "note": "after AR2(L): gate(L+1) on ffn_norm(L+1)(hc_pre(blk_out(L), hc_ffn_pre(L))); loses MoE(L) 0.14 ms lead"
+   },
+   "post_moe_hc_attn_pre": {
+    "top6_recall": 0.8244,
+    "enc_top6_recall": 0.7505,
+    "dec_top6_recall": 0.8946,
+    "top3_precision": 0.9494,
+    "top2_precision": 0.9731,
+    "lead_time_ms": 0.08,
+    "note": "after L+1 hc_attn_mixes: gate(L+1) on ffn_norm(L+1)(hc_pre(blk_out(L), hc_attn_pre(L+1))); +12.1 pt recall but only 0.08 ms lead (< 0.48 ms/expert)"
+   },
+   "attn_in_L1": {
+    "top6_recall": 0.5579,
+    "enc_top6_recall": 0.5214,
+    "dec_top6_recall": 0.5926,
+    "top3_precision": 0.7714,
+    "top2_precision": 0.8491,
+    "lead_time_ms": 0.08,
+    "note": "gate(L+1) on attn_in(L+1) = attn_norm(L+1)(hc_pre(blk_out(L), hc_ffn_pre(L))); wrong norm scale hurts recall (-14.7 pt)"
+   }
+  },
+  "decision": "Keep pred1 = gate(L+1) on ffn_in(L) issued at P19(L): post_moe_hc_ffn_pre using hc_ffn_pre(L) does not improve recall (0.698 vs 0.705) while losing the 0.14 ms MoE(L) lead window; post_moe_hc_attn_pre reaches 0.826 top-6 recall (0.950 top-3 precision) because it uses L+1 hc_attn_pre, but is only available at L+1 entry (0.08 ms lead vs 0.48 ms/expert transfer) and requires streaming hc_attn_fn(L+1) plus ffn_norm(L+1) early."
+ },
+ "plan_out": "mk/engine/plan/c05_paging_policy.json",
+ "_inputs": {
+  "routes": "mk/dumps/routes_4096.pt",
+  "routes_sha12": "a8b87e5e9812",
+  "q01_json": "mk/harness/metrics/q01_dram_alloc.json",
+  "q02_json": null,
+  "sources": {
+   "mk/kernels/paging/pc_policy.h": "b249f524f52f",
+   "mk/kernels/paging/pc_host.c": "f87f17a29cdc",
+   "mk/engine/paging_policy.py": "b158a5aede1c",
+   "mk/tests/test_paging_policy.py": "215ba99a9315",
+   "mk/engine/c05_paging_policy.py": "e0d72709b20d",
+   "mk/engine/c05_paging_policy.sh": "87596e6c2e56"
+  }
+ },
+ "_files": [
+  "mk/kernels/paging/pc_policy.h",
+  "mk/kernels/paging/pc_host.c",
+  "mk/engine/paging_policy.py",
+  "mk/tests/test_paging_policy.py",
+  "mk/engine/c05_paging_policy.py",
+  "mk/engine/c05_paging_policy.sh",
+  "mk/engine/plan/c05_paging_policy.json"
+ ],
+ "_decisions": {
+  "paging_policy_source": "mk/kernels/paging/pc_policy.h",
+  "paging_pools_4300_enc_dec": [
+   115,
+   100
+  ],
+  "paging_prefetch_top_p": 2
+ },
+ "_notes": "C policy (mk/kernels/paging/pc_policy.h) matches curves.py stack-distance LRU to 0.0000 pts at pf=0 and 0.0424/0.0748 pts at pf=2/pf=3 (4300 slots = 115 enc / 100 dec). On the depth-2 CQ window (LinkDepth), top-2 beats top-3: 25.612 vs 25.904 ms/tok at 3960 slots, and 23.859 vs 24.074 ms/tok at 4300 slots.",
+ "t_total_s": 202.07
+}

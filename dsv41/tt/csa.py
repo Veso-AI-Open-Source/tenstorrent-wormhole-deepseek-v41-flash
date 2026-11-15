@@ -9,17 +9,28 @@ Three layer modes (model.py Attention/Compressor/Indexer):
 v0 trick: the reference gathers each query's top-512 compressed entries and attends over them. Dense
 attention over ALL compressed entries with an additive mask that is 0 on exactly those entries is the
 same function, needs no gather/scatter, and costs O(s * s/ratio): right for bring-up (<= a few K
-tokens), wrong for long context.
+tokens), wrong for long context (s17 replaces it with a row gather).
 """
 import torch
 import ttnn
 from mesh import to_dev, mm, TP, rms_norm, blend_row
-from attn import Attention, StepCtx, all_reduce_sum, NEG, WIN, H, D
+from attn import Attention, StepCtx, all_reduce_sum, attn_reduce, NEG, WIN, H, D
 import rope
+import attn as _attn
 
 IDX_HEADS, IDX_DIM, TOPK = 32, 128, 512
 import os as _os
 # env overrides exist so the long-context code paths can be exercised (and gated) on short sequences
+# MK_ATTN_SELECT=1: the sparse (n_c > TOPK) decode step's top-512 selection mask comes from one one-core kernel
+# (rope_cache.cpp MODE_TOPK_MASK, 116 us) instead of add/ttnn.topk/slice/ge/sub/mul/add/copy (~3.1 ms at 1024 entries)
+ATTN_SELECT = _os.environ.get("MK_ATTN_SELECT", "0") == "1"
+# MK_ATTN_MASKED=1: the sparse decode step's softmax runs the fused kernel with the selection mask instead of
+# stock scale/add-mask/concat/softmax/slice
+ATTN_MASKED = _os.environ.get("MK_ATTN_MASKED", "0") == "1"
+CSA_POOL_FAST = _os.environ.get("MK_CSA_POOL_FAST", "1") == "1"
+import mesh as _mesh
+_mesh.ATTN_SELECT = True if ATTN_SELECT else None             # units.json probe (mesh.ATTN_SELECT)
+_mesh.ATTN_MASKED = True if ATTN_MASKED else None             # units.json probe (mesh.ATTN_MASKED)
 BUCKET = int(_os.environ.get("DSV41_BUCKET", 16384)); SCORE_BYTES = int(_os.environ.get("DSV41_SCORE_MB", 256)) << 20; COMPACT_BYTES = int(_os.environ.get("DSV41_COMPACT_MB", 48)) << 20
 
 
@@ -32,23 +43,75 @@ class Shared:
     ratio = 0
     ckv = None           # decode: the source's persistent compressed-KV cache [1,1,Nmax,512]
     ik = None            # decode: the source's persistent index-key cache     [1,1,Nmax,128]
+    ckv_sel = None       # decode: gathered top-512 compressed-KV entries      [1,1,512,512]
     mask_dec = None      # decode: [1,1,1,Nmax] additive selection mask (one fixed buffer per ratio, see mask_bufs)
     mask_multi = None    # verify pass: [1,1,s,Nmax] selection mask published by the last index source
     uniform = False      # decode: take the branch-free path (a trace must not depend on the position)
 
     def __init__(self):
         self.mask_bufs = {}
+        self.ckv_sel_bufs = {}
+        self._owned_ckv = False
+
+    def _free_kv_slices(self):
+        if getattr(self, "_owned_ckv", False):
+            for t in (self.compress_kv, self.index_k):
+                if t is not None:
+                    try:
+                        ttnn.deallocate(t)
+                    except Exception:
+                        pass
+            self._owned_ckv = False
+        self.compress_kv = None
+        self.index_k = None
+
+    def reset_prefill(self):
+        self._free_kv_slices()
+        old_masks = self.masks or ()
+        if self.mask_c is not None and all(self.mask_c is not t for t in old_masks):
+            try:
+                ttnn.deallocate(self.mask_c)
+            except Exception:
+                pass
+        for t in old_masks:
+            try:
+                ttnn.deallocate(t)
+            except Exception:
+                pass
+        self.mask_c = None
+        self.masks = None
+        self.chunk = None
+        self.uniform = False
+        self.fast_short = False
+        if "cache" in self.__dict__:
+            for t in list(self.__dict__["cache"].values()):
+                try:
+                    ttnn.deallocate(t)
+                except Exception:
+                    pass
+            self.__dict__["cache"].clear()
+        return self
 
 
 class CSA(Attention):
     def __init__(self, dev, w, ratio, mode, max_pos=4096):
         super().__init__(dev, w, rope_base=160000.0, yarn=True, max_pos=max_pos)
         self.ratio, self.mode = ratio, mode
-        self.nmax, self.st = max_pos // ratio, None
+        self.nmax = max(1024, -(-(max_pos // ratio) // 1024) * 1024)
+        self.st = None
+        if self.mode == "full":
+            self.ckv = to_dev(dev, torch.zeros(1, 1, self.nmax, D))
+            self.ckv_512 = self.ckv if self.nmax <= TOPK else to_dev(dev, torch.zeros(1, 1, TOPK, D))
+            self.ik = to_dev(dev, torch.zeros(1, 1, self.nmax, IDX_DIM))
+            if self.ratio == 2:
+                self.st_bufs()
 
     # ---- compressor: [1,1,s,5120] -> latent [1,1,s/ratio,512], normed, NOT yet rotated
     def _pool(self, kv, sc, n):
         """softmax-gated pooling of `ratio` consecutive tokens, per channel. kv/sc [1,1,n*r,512] -> [1,1,n,512]."""
+        if CSA_POOL_FAST and self.ratio == 2 and 1 <= n <= 4 and kv.dtype == ttnn.bfloat16 and sc.dtype == ttnn.bfloat16:
+            from rope_cache_op import pool2_rows
+            return pool2_rows(self.dev, kv, sc, n)
         pair = lambda t: ttnn.transpose(ttnn.reshape(t, (1, n, self.ratio, D)), 2, 3)                # [1,n,512,r]
         return ttnn.reshape(ttnn.sum(ttnn.mul(pair(kv), ttnn.softmax(pair(sc), dim=-1)), dim=3, keepdim=True), (1, 1, n, D))
 
@@ -59,7 +122,13 @@ class CSA(Attention):
         kv = mm(x, self.w["comp_wkv"])
         if self.ratio > 1:
             sc = mm(x, self.w["comp_wgate"])
-            self.st = (kv[:, :, s - 1 : s, :], sc[:, :, s - 1 : s, :]) if s % self.ratio else None
+            if s % self.ratio:
+                bk, bs = self.st_bufs()
+                ttnn.copy(kv[:, :, s - 1 : s, :], bk)
+                ttnn.copy(sc[:, :, s - 1 : s, :], bs)
+                self.st = (bk, bs)
+            else:
+                self.st = None
             kv = self._pool(kv[:, :, : n * self.ratio, :], sc[:, :, : n * self.ratio, :], n)
         return rms_norm(kv, self.w["comp_norm"])
 
@@ -71,12 +140,18 @@ class CSA(Attention):
         """sum_h relu(q_h . k) * w_h  -> [1,1,s,n_c], identical on every chip after the all-reduce."""
         s = x.shape[2]; hl = IDX_HEADS // TP
         q = mm(qr, self.w["idx_wq_b"])
-        q = ttnn.reshape(q, (1, hl, 1, IDX_DIM)) if s == 1 else ttnn.transpose(ttnn.reshape(q, (1, s, hl, IDX_DIM)), 1, 2)   # [1,4,s,128]
-        q = rope.apply(q, cos, sin)
+        if s <= 32:
+            q = rope.apply(ttnn.experimental.view(q, [1, hl, s, IDX_DIM]), cos, sin)
+            if 1 <= s <= 8 and int(index_k.shape[2]) > 0 and int(index_k.shape[2]) % 32 == 0 and q.dtype == ttnn.bfloat16 and index_k.dtype == ttnn.bfloat16:
+                from rope_cache_op import idx_score_sum4_rows
+                return attn_reduce(idx_score_sum4_rows(self.dev, mm(q, index_k, transpose_b=True), mm(x, self.w["idx_weights_proj"]), s))
+        else:
+            q = ttnn.transpose(ttnn.reshape(q, (1, s, hl, IDX_DIM)), 1, 2)                       # [1,4,s,128]
+            q = rope.apply(q, cos, sin)
         wt = ttnn.mul(mm(x, self.w["idx_weights_proj"]), IDX_DIM ** -0.5 * IDX_HEADS ** -0.5)    # [1,1,s,4]
         wt = ttnn.reshape(wt, (1, hl, 1, 1)) if s == 1 else ttnn.transpose(ttnn.reshape(wt, (1, s, hl, 1)), 1, 2)                                 # [1,4,s,1]
         sc = ttnn.mul(ttnn.relu(mm(q, index_k, transpose_b=True)), wt)                         # [1,4,s,n_c]
-        return all_reduce_sum(ttnn.sum(sc, dim=1, keepdim=True))
+        return attn_reduce(ttnn.sum(sc, dim=1, keepdim=True))
 
     def select(self, scores, s, n_c, start_pos=0):
         """Additive mask [1,1,s,n_c]: 0 on each query's top-512 REACHABLE entries, NEG elsewhere."""
@@ -102,31 +177,56 @@ class CSA(Attention):
         qr, q = self._q(x, cos, sin)
         kv_w = self._kv(x, cos, sin)
         if self.mode == "full" and kv_ready:                        # CED tail: the cache already holds every entry up to start_pos + s
-            self._ckv_bufs = {}
+            shared._free_kv_slices()
             w = min(self.nmax, -(-n_c // BUCKET) * BUCKET) if n_c > BUCKET else n_c
             shared.width, shared.ratio = w, r
+            shared._owned_ckv = w != self.nmax
             shared.compress_kv = self.ckv if w == self.nmax else self.ckv[:, :, :w, :]
             shared.index_k = self.ik if w == self.nmax else self.ik[:, :, :w, :]
         elif self.mode == "full":
-            self._ckv_bufs = {}
+            shared._free_kv_slices()
             cos_c, sin_c = rope.tables(self.dev, self.angles[start_pos : start_pos + n_new * r : r])
             latent = self.compress(x)
             ik_new, ckv_new = self.index_keys(latent, cos_c, sin_c), rope.apply(latent, cos_c, sin_c)
-            # persistent caches: [previous entries | this pass | zero tail], rebuilt per pass (no slice-write op for this)
-            def grow(old, new, d):
-                parts = ([old[:, :, :n_prev, :]] if n_prev else []) + [new]
-                if n_c < self.nmax: parts.append(to_dev(self.dev, torch.zeros(1, 1, self.nmax - n_c, d)))
-                return parts[0] if len(parts) == 1 else ttnn.concat(parts, dim=2)
-            self.ckv, self.ik = grow(getattr(self, "ckv", None), ckv_new, D), grow(getattr(self, "ik", None), ik_new, IDX_DIM)
+            from rope_cache_op import copy_rows_inplace
+            if getattr(self, "ckv", None) is None or int(self.ckv.shape[2]) < self.nmax:
+                self.ckv = to_dev(self.dev, torch.zeros(1, 1, self.nmax, D))
+            if getattr(self, "ckv_512", None) is None:
+                self.ckv_512 = self.ckv if self.nmax <= TOPK else to_dev(self.dev, torch.zeros(1, 1, TOPK, D))
+            if getattr(self, "ik", None) is None or int(self.ik.shape[2]) < self.nmax:
+                self.ik = to_dev(self.dev, torch.zeros(1, 1, self.nmax, IDX_DIM))
+            copy_rows_inplace(self.ckv, ckv_new, n_prev)
+            if self.ckv_512 is not self.ckv and n_prev < TOPK:
+                cnt512 = min(n_new, TOPK - n_prev)
+                sl512 = ckv_new if cnt512 == n_new else ckv_new[:, :, :cnt512, :]
+                copy_rows_inplace(self.ckv_512, sl512, n_prev)
+                if sl512 is not ckv_new:
+                    ttnn.deallocate(sl512)
+            copy_rows_inplace(self.ik, ik_new, n_prev)
+            ttnn.deallocate(ckv_new)
+            ttnn.deallocate(ik_new)
             # Attend over a cache WIDTH rounded up to a multiple of 16K (entries beyond n_c are masked by `reach`):
             # every distinct width recompiles every attention program, and at 128K there would be 16 of them.
             shared.width = w = min(self.nmax, -(-n_c // BUCKET) * BUCKET) if n_c > BUCKET else n_c
+            shared._owned_ckv = w != self.nmax
             shared.compress_kv = self.ckv if w == self.nmax else self.ckv[:, :, :w, :]
             shared.index_k = self.ik if w == self.nmax else self.ik[:, :, :w, :]
             shared.ratio = r
         if kv_only:                                                  # CED: this layer only feeds the decoder's global KV for these tokens
             return None
         if self.mode in ("full", "reindex"):
+            if shared.masks:
+                if shared.mask_c is not None and all(shared.mask_c is not t for t in shared.masks):
+                    try:
+                        ttnn.deallocate(shared.mask_c)
+                    except Exception:
+                        pass
+                for t in shared.masks:
+                    try:
+                        ttnn.deallocate(t)
+                    except Exception:
+                        pass
+                shared.mask_c = None
             shared.masks = []
         elif shared.masks is None and shared.mask_c is not None:     # a gate handed us one full [s, n_c] selection mask
             full = shared.mask_c
@@ -225,36 +325,44 @@ class CSA(Attention):
                     cache_write_multi(self.ik, ik_raw, n_prev, n_new, cos=cos_c, sin=sin_c)
                     ckv_rot = rope.apply(latent, cos_c, sin_c)
                     cache_write_multi(self.ckv, ckv_rot, n_prev, n_new)
-                    for cw, cb in getattr(self, "_ckv_bufs", {}).items():
-                        cache_write_multi(cb, ckv_rot, n_prev, n_new)
+                    if self.ckv_512 is not self.ckv and n_prev < TOPK:
+                        cnt512 = min(n_new, TOPK - n_prev)
+                        sl512 = ckv_rot if cnt512 == n_new else ckv_rot[:, :, :cnt512, :]
+                        cache_write_multi(self.ckv_512, sl512, n_prev, cnt512)
+                        if sl512 is not ckv_rot:
+                            ttnn.deallocate(sl512)
                 else:
+                    from rope_cache_op import copy_rows_inplace
                     P, keep = ctxm.cache_P(r, n_prev, n_new)
+                    ckv_rot = rope.apply(latent, cos_c, sin_c)
                     ttnn.copy(ttnn.add(ttnn.mul(self.ik, keep), mm(P, self.index_keys(latent, cos_c, sin_c))), self.ik)
-                    ttnn.copy(ttnn.add(ttnn.mul(self.ckv, keep), mm(P, rope.apply(latent, cos_c, sin_c))), self.ckv)
-                    for cw, cb in getattr(self, "_ckv_bufs", {}).items():
-                        ttnn.copy(self.ckv if cw == self.nmax else self.ckv[:, :, :cw, :], cb)
+                    ttnn.copy(ttnn.add(ttnn.mul(self.ckv, keep), mm(P, ckv_rot)), self.ckv)
+                    if self.ckv_512 is not self.ckv and n_prev < TOPK:
+                        cnt512 = min(n_new, TOPK - n_prev)
+                        sl512 = ckv_rot if cnt512 == n_new else ckv_rot[:, :, :cnt512, :]
+                        copy_rows_inplace(self.ckv_512, sl512, n_prev)
+                        if sl512 is not ckv_rot:
+                            ttnn.deallocate(sl512)
             shared.ckv, shared.ik = self.ckv, self.ik
         n_c = (pos + s) // r
         if n_c <= TOPK:
-            ckv_w = min(self.nmax, max(64, -(-max(n_c, 1) // 64) * 64))
+            ckv_w = min(self.nmax, TOPK)
             if self.mode == "full":
-                bufs = self.__dict__.setdefault("_ckv_bufs", {})
-                buf = bufs.get(ckv_w)
-                if buf is None:
-                    buf = bufs[ckv_w] = to_dev(self.dev, torch.zeros(1, 1, ckv_w, D))
-                    ttnn.copy(self.ckv if ckv_w == self.nmax else self.ckv[:, :, :ckv_w, :], buf)
-                shared.ckv_active = buf
+                shared.ckv_active = self.ckv_512
             keys = ttnn.concat([self.win, shared.ckv_active, kv_w], dim=2)
             self.ring_write_multi(kv_w, ctxm)
             return self._attend(q, keys, ctxm.csa_short_mask(r, ckv_w, s), cos, sin)
         keys_w, mask_w = self.window_keys_multi(kv_w, pos, ctxm)
         self.ring_write_multi(kv_w, ctxm)
+        w_c = self.nmax if self.nmax <= 4096 else min(self.nmax, 8192 if n_c + 512 <= 8192 else self.nmax)
+        ik_use = shared.ik if w_c == self.nmax else shared.ik[:, :, :w_c, :]
+        ckv_use = shared.ckv if w_c == self.nmax else shared.ckv[:, :, :w_c, :]
         if self.mode in ("full", "reindex"):
-            reach = ctxm.reach(r)
-            masked = ttnn.add(self.index_scores(x, qr, shared.ik, cos, sin), reach)
+            reach = ctxm.reach(r, width=w_c)
+            masked = ttnn.add(self.index_scores(x, qr, ik_use, cos, sin), reach)
             kth = ttnn.topk(masked, k=TOPK, dim=-1, largest=True, sorted=True)[0][:, :, :, TOPK - 1 : TOPK]
             shared.mask_multi = ttnn.add(ttnn.mul(ttnn.sub(ttnn.ge(masked, kth), 1.0), -NEG), reach)
-        keys = ttnn.concat([keys_w, shared.ckv], dim=2)
+        keys = ttnn.concat([keys_w, ckv_use], dim=2)
         return self._attend(q, keys, ttnn.concat([mask_w, shared.mask_multi], dim=3), cos, sin)
 
     def restore_pair(self, P):
@@ -266,6 +374,17 @@ class CSA(Attention):
             ttnn.copy(kv[:, :, j : j + 1, :], bk); ttnn.copy(sc[:, :, j : j + 1, :], bs); self.st = (bk, bs)
         else:
             self.st = None
+
+    def short_width(self, n_c, pos, shared: Shared):
+        """Width of the compressed-KV slab the short decode path (n_c <= TOPK) attends over; the softmax kernel reads
+        min(n_c, nmax) entries from it, so the slab must hold every n_c a captured trace will replay with.
+        Eager: n_c rounded up to 64. Traced: DecodeTrace recaptures every 64 positions while pos+1 <= 512 but never
+        between pos 512 and 1023, so from pos 512 the slab is the full TOPK width (fix 2026-11-06: the ratio-2 layers
+        kept the 320-wide slab of pos 514, and from pos 641 they lost every new compressed entry while the kernel's
+        count ran past the slab into the next head's scores)."""
+        if shared.uniform and pos + 1 > TOPK:
+            return min(self.nmax, TOPK)
+        return min(self.nmax, max(64, -(-max(n_c, 1) // 64) * 64))
 
     def decode(self, x, pos, shared: Shared, ctx=None):
         r = self.ratio; n_c = (pos + 1) // r
@@ -293,28 +412,45 @@ class CSA(Attention):
                 ik_raw = rms_norm(mm(latent, self.w["idx_wk"]), self.w["idx_k_norm"])
                 cache_write_1(self.ik, ik_raw, ctx.pos_buf, slot_idx, cos=cos_c, sin=sin_c)
                 cache_write_1(self.ckv, latent, ctx.pos_buf, slot_idx, cos=cos_c, sin=sin_c)
+                if self.ckv_512 is not self.ckv and n_c <= TOPK:
+                    cache_write_1(self.ckv_512, latent, ctx.pos_buf, slot_idx, cos=cos_c, sin=sin_c)
                 if r > 1: self.st = None
             shared.ckv, shared.ik = self.ckv, self.ik
         if n_c <= TOPK and (not shared.uniform or getattr(shared, "fast_short", False)):
-            ckv_w = min(self.nmax, max(64, -(-max(n_c, 1) // 64) * 64))
             if self.mode == "full":
-                bufs = self.__dict__.setdefault("_ckv_bufs", {})
-                buf = bufs.get(ckv_w)
-                if buf is None:
-                    buf = bufs[ckv_w] = to_dev(self.dev, torch.zeros(1, 1, ckv_w, D))
-                    ttnn.copy(self.ckv if ckv_w == self.nmax else self.ckv[:, :, :ckv_w, :], buf)
-                elif latent is not None:
-                    ttnn.copy(self.ckv if ckv_w == self.nmax else self.ckv[:, :, :ckv_w, :], buf)
-                shared.ckv_active = buf
+                if shared.uniform:
+                    shared.ckv_active = self.ckv_512
+                else:
+                    ckv_w = self.short_width(n_c, pos, shared)
+                    shared.ckv_active = self.ckv_512 if ckv_w == TOPK else self.ckv_512[:, :, :ckv_w, :]
             keys = ttnn.concat([self.win, shared.ckv_active], dim=2)
             return self._attend(q, keys, None, cos, sin, pos_buf=ctx.pos_buf, mode_slot=4 if r == 2 else 5)
+        if ATTN_SELECT and self.nmax <= 1024 and (ATTN_MASKED or _attn.ATTN_ROWS):
+            if self.mode in ("full", "reindex"):
+                from rope_cache_op import topk_mask_1
+                buf = shared.mask_bufs.get(r)
+                if buf is None:
+                    buf = shared.mask_bufs[r] = to_dev(self.dev, torch.zeros(1, 1, 1, self.nmax))
+                topk_mask_1(self.index_scores(x, qr, shared.ik, cos, sin), ctx.pos_buf, 4 if r == 2 else 5, buf, TOPK)
+                shared.mask_dec = buf
+            keys = ttnn.concat([self.win, shared.ckv], dim=2)
+            return self._attend(q, keys, None, cos, sin, pos_buf=ctx.pos_buf, mode_slot=4 if r == 2 else 5, sel_mask=shared.mask_dec)
+        if ATTN_SELECT and self.nmax <= 65536:
+            if self.mode in ("full", "reindex"):
+                from rope_cache_op import topk_gather_ckv_1
+                sel_buf = shared.ckv_sel_bufs.get(r)
+                if sel_buf is None:
+                    sel_buf = shared.ckv_sel_bufs[r] = to_dev(self.dev, torch.zeros(1, 1, TOPK, D))
+                sc_idx = self.index_scores(x, qr, shared.ik, cos, sin)
+                topk_gather_ckv_1(sc_idx, ctx.pos_buf, 4 if r == 2 else 5, shared.ckv, sel_buf, TOPK)
+                shared.ckv_sel = sel_buf
+            keys = ttnn.concat([self.win, shared.ckv_sel], dim=2)
+            return self._attend(q, keys, None, cos, sin, pos_buf=ctx.pos_buf, mode_slot=6 if r == 2 else 7)
         if self.mode in ("full", "reindex"):
             reach = ctx.reach[r]
             if n_c <= TOPK and not shared.uniform:
                 mask = reach
             else:
-                # n_c <= TOPK inside a trace (shared.uniform): fewer than k reachable entries -> the k-th masked score
-                # is NEG -> ge() keeps everything -> mask == reach. Same function, no data-dependent branch.
                 masked = ttnn.add(self.index_scores(x, qr, shared.ik, cos, sin), reach)
                 kth = ttnn.topk(masked, k=TOPK, dim=-1, largest=True, sorted=True)[0][:, :, :, TOPK - 1 : TOPK]
                 mask = ttnn.add(ttnn.mul(ttnn.sub(ttnn.ge(masked, kth), 1.0), -NEG), reach)
@@ -323,4 +459,6 @@ class CSA(Attention):
                 buf = shared.mask_bufs[r] = to_dev(self.dev, torch.zeros(1, 1, 1, self.nmax))
             ttnn.copy(mask, buf); shared.mask_dec = buf
         keys = ttnn.concat([self.win, shared.ckv], dim=2)
+        if (ATTN_MASKED or _attn.ATTN_ROWS) and keys.shape[2] <= WIN + 1024:            # (heads-as-rows needs the fused path)
+            return self._attend(q, keys, None, cos, sin, pos_buf=ctx.pos_buf, mode_slot=4 if r == 2 else 5, sel_mask=shared.mask_dec)
         return self._attend(q, keys, ttnn.concat([ctx.ring_mask, shared.mask_dec], dim=3), cos, sin)

@@ -25,17 +25,21 @@ def tables(dev, angles: torch.Tensor):
     return to_dev(dev, c.view(1, 1, *c.shape)), to_dev(dev, s.view(1, 1, *s.shape))
 
 
+import mesh as _mesh
+
 _T = {}
+_mesh._CLOSE_HOOKS.append(_T.clear)
 
 
 def _trans(dev):
     """The 32x32 pair-swap matrix rotary_embedding_llama wants: (x @ T)[2i] = -x[2i+1], (x @ T)[2i+1] = x[2i]."""
-    if id(dev) not in _T:
+    ep = _mesh.MESH_EPOCH
+    if ep not in _T:
         t = torch.zeros(32, 32)
         for i in range(16):
             t[2 * i + 1, 2 * i] = -1.0; t[2 * i, 2 * i + 1] = 1.0
-        _T[id(dev)] = to_dev(dev, t.view(1, 1, 32, 32))
-    return _T[id(dev)]
+        _T[ep] = to_dev(dev, t.view(1, 1, 32, 32))
+    return _T[ep]
 
 
 def apply(x, cos, sin, inverse=False):

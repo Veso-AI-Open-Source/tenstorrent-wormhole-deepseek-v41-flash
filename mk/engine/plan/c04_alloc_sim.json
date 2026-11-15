@@ -1,0 +1,34 @@
+{
+ "alloc_check_ok": 1,
+ "sim": 1,
+ "plan_sha": "e1b2617",
+ "worker_l1_size": 1300128,
+ "grid": [
+  8,
+  8
+ ],
+ "arena_addr": 427008,
+ "arena_addr_predicted": 427008,
+ "ready_addr": 356192,
+ "ready_addr_predicted": 356192,
+ "d2h_cfg_addr": 356128,
+ "d2h_cfg_addr_predicted": 356128,
+ "lockstep_addrs_match": 1,
+ "rec_addr": 355872,
+ "cb_addrs": {
+  "(0, 0):cb0": 499840,
+  "(0, 0):cb1": 427008,
+  "(0, 0):cb20": 199008,
+  "(1, 7):cb1": 427008,
+  "(1, 7):cb2": 474880,
+  "(1, 7):cb20": 199008,
+  "(2, 0):cb1": 427008,
+  "(2, 0):cb2": 474880,
+  "(2, 0):cb20": 199008
+ },
+ "cb_addr_errors": [],
+ "cb_addrs_match": 1,
+ "static_cb_clash_bytes": 158720,
+ "static_cb_clash_refused": 1,
+ "static_cb_clash_msg": "TT_THROW @ /tt-metal/tt_metal/impl/program/program.cpp:2624: tt::exception\ninfo:\nStatically allocated circular buffers in program 2 clash with L1 buffers on core range [0-0 - 0-0]. L1 buffer allocated at 355872 and static circular buffer region ends at 358112\nbacktrace:\n --- /tt-metal/ttnn/ttnn/../."
+}

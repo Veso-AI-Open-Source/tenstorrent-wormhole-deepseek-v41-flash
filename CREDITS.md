@@ -21,6 +21,11 @@ This bring-up stands on work with clear owners.
     rope pair swap, at HiFi4.
   - **The `.tensorbin` format** read by `ttnn.load_tensor` as an mmap, which makes
     the host expert store possible without a copy.
+  - **Vendored `deepseek_v3_b1` unified kernels (`mk/kernels/vendor/b1/`)**,
+    Apache-2.0 kernel utility headers from `tt-metal v0.81` (`e5b49d7b`,
+    `models/demos/deepseek_v3_b1/unified_kernels`), adapted for Wormhole RV32IM
+    single-writer epoch synchronization and 32-CB reconfig tables in the MK41
+    persistent Decode Megakernel (DMK).
 
 - **Our own Kimi-Linear bring-up**
   (https://github.com/Veso-AI-Open-Source/tenstorrent-wormhole-kimi-linear)

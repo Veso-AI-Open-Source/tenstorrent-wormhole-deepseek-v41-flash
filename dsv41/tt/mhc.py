@@ -1,6 +1,6 @@
 """Manifold-constrained hyper-connections on the mesh (stock ops + one custom kernel in decode).
 
-LAYOUT: the residual stream is x [1, 4, s, d], and the hc copies live in dim 1. NOT [1, s, 4, d]: TILE layout
+LAYOUT: the residual stream is x [1, 4, s, d] — the hc copies live in dim 1. NOT [1, s, 4, d]: TILE layout
 pads the last two dims to multiples of 32, so a trailing-but-one dim of 4 becomes 32 and every stream tensor
 (and every op on it) is 8x too big. Measured: 1.34 GB instead of 168 MB at s=4096.
 

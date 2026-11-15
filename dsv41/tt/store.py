@@ -15,7 +15,7 @@ class ExpertStore:
     def __init__(self, fmt="mixed", root=None):
         """fmt "mixed" = the final store weights/experts/ (per-layer format in manifest.json);
         "bfp8"/"bfp4" = a single-format directory used by the implementation gates."""
-        self.root = root or os.environ.get("DSV41_ROOT") or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        self.root = root or os.environ.get("DSV41_ROOT", os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
         base = os.path.join(self.root, "weights")
         self.dir = os.path.join(base, "experts" if fmt == "mixed" else f"experts_{fmt}")
         os.makedirs(self.dir, exist_ok=True)
@@ -56,12 +56,13 @@ class ExpertStore:
             if self.root not in sys.path:
                 sys.path.insert(0, self.root)
             from ckpt import Checkpoint
-            self._ck = Checkpoint()
+            ck = Checkpoint()
             fmtdir = os.path.join(self.root, "dumps", "fmt")
             self._hdr = {
                 f: {p: open(f"{fmtdir}/header_{p}_{f}.bin", "rb").read() for p in ("w1", "w2")}
                 for f in ("bfp4", "bfp8")
             }
+            self._ck = ck            # published LAST: the unlocked fast path above treats _ck as "both are ready"
 
     def _pack_one_proj(self, layer, e, pj):
         lname = f"L{layer:02d}" if isinstance(layer, int) else layer

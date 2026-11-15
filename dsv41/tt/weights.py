@@ -1,7 +1,7 @@
 """Streamed checkpoint loader -> device tensors on the 1x8 mesh.
 
 Supports transparent pre-tilized .tensorbin + host .pt caching under
-$DSV41_ROOT/weights/residents_cache
+$DSV41_ROOT/weights/residents_cache (or /dev/shm/mk41/dsv41_residents when present)
 so subsequent 40-layer model boots skip FP8 CPU dequantization, transpose, and
 CPU tilizing, loading directly into 1x8 Wormhole DRAM via ttnn.load_tensor.
 """
@@ -26,7 +26,9 @@ E4M3 = _e4m3_lut()
 
 
 def _resolve_cache_dir() -> str:
-    root = os.environ.get("DSV41_ROOT") or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    root = os.environ.get("DSV41_ROOT", os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    if not os.path.isdir(root):
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     cdir = os.path.join(root, "weights", "residents_cache")
     os.makedirs(cdir, exist_ok=True)
     return cdir

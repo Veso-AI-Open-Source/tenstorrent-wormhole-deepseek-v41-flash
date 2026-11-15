@@ -5,6 +5,8 @@ import ttnn
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 KERNEL = os.path.join(os.path.dirname(_HERE), "kernels", "slot_cat.cpp")
+if not os.path.exists(KERNEL):
+    KERNEL = os.path.join(os.environ.get("DSV41_ROOT", os.path.dirname(_HERE)), "kernels", "slot_cat.cpp")
 PAGE16 = 2048
 
 
@@ -50,6 +52,13 @@ class SlotCatOp:
         self._ctrl_wt_view = self._ctrl_bf16[0, 0, 0, :60].view(6, 10)[:, 9]
         self._ctrl_wt_multi = self._ctrl_bf16[0, 0, 0, 64:112].view(6, 8)
         self._rep = ttnn.ReplicateTensorToMesh(dev)
+        # MK_FASTHOST: one replicated host tensor built once over _ctrl_bf16. ttnn borrows the torch storage for a
+        # replicated row-major bf16 tensor (checked on this build, mk/engine/decode/bench_host.py), so a ctrl update is
+        # an in-place write + one enqueue (45 us) instead of from_torch + enqueue (68 us). The enqueue copies the bytes
+        # into the issue queue, so the next in-place write cannot race it.
+        self._ctrl_host = None
+        if os.environ.get("MK_FASTHOST", "0") == "1":
+            self._ctrl_host = ttnn.from_torch(self._ctrl_bf16, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self._rep)
 
     def _fill_slot_addrs(self, slots: list):
         for k, s in enumerate(slots):
@@ -75,6 +84,9 @@ class SlotCatOp:
         """Write the 6 chosen slot buffer addresses and 6 routing weights into the fixed 256-byte ROW_MAJOR ctrl_dev buffer."""
         self._fill_slot_addrs(slots)
         self._ctrl_wt_view.copy_(wt_1d)
+        if self._ctrl_host is not None:
+            ttnn.copy_host_to_device_tensor(self._ctrl_host, self.ctrl_dev)
+            return
         ttnn.copy_host_to_device_tensor(
             ttnn.from_torch(self._ctrl_bf16, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self._rep),
             self.ctrl_dev,

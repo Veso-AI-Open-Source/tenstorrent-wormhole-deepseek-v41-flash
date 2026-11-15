@@ -1,7 +1,7 @@
 """One definition of 'the same model', used by every end-to-end gate.
 
 CALIBRATION (2026-09-17, 512 teacher-forced tokens of mixed prose/code/arithmetic): turning the
-reference's activation fake-quants OFF, a change that only makes the arithmetic MORE exact, scores
+reference's activation fake-quants OFF — a change that only makes the arithmetic MORE exact — scores
 raw top-1 agreement 0.939 (KL 0.018). Every one of its 31 flips sits where the reference itself is
 unsure: agreement is 1.000 where ref top-1 prob >= 0.9, 0.994 in [0.5, 0.9), 0.870 below 0.5, and the
 two candidates at a flip differ by 0.05 in reference probability on average. 45% of positions on this

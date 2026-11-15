@@ -1,6 +1,6 @@
 """Engram conditional memory. HOST: hash token n-grams to row ids (integer math on token ids) and fetch
 24 FP8 rows per token from the 98 GB table straight out of the checkpoint mmap (NVMe / page cache).
-DEVICE: everything else: the 6144 -> 25600 projection, the normalized-dot gate, the residual add.
+DEVICE: everything else — the 6144 -> 25600 projection, the normalized-dot gate, the residual add.
 Reference: engram.py NgramHashState, model.py ParallelEngramEmbedding / Engram."""
 import numpy as np
 import torch

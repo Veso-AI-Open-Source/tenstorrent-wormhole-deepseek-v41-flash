@@ -1,0 +1,73 @@
+{
+ "_doc": "k02_matvec_sim contract: K-split, W-core units, bank resident-stream order, dense-row partial landing, gang reduce, activation split, control records. Producer k02_matvec_sim (mk/engine/matvec_plan.py, mk/kernels/matvec); consumers c04b_packer (stream image order), k03_matvec_cards, e01 (DMK W/A roles).",
+ "ksplit": "slice s of S covers K tiles [k0, k0+nk), nk = Kt//S + (s < Kt%S), contiguous; slice s -> bank s//2 (c04 w_pairs order), member s%2 (0 reader, 1 partner)",
+ "bank_stream": "per bank one contiguous tile span in bank order: per matvec (phase order) the reader's unit, then the partner's unit; ring token serializes the bank's units in that order",
+ "unit_tiles": {
+  "std_split": "for j0 in range(0, J, bct): for k in slice: W[k][j0 .. j0+min(bct, J-j0))",
+  "mhc": "for j: for k in slice: Fh[k][j], Fl[k][j]  (Fh = bf16_rne(fn), Fl = bf16_rne(fn - Fh))"
+ },
+ "units": {
+  "std": "HiFi3, x bf16 [1x32] (act_in), W bf16 FP8 image; bct <= 4",
+  "split": "HiFi2, Dst hi = x.W (SrcB reads x's top 1+6 bits) + Dst lo = x_lo.W, SFPU add; bct <= 2",
+  "mhc": "HiFi2, (x.Fh + x_lo.Fh) + (x.Fl + x_lo.Fl), SFPU adds in that order; bct = 1"
+ },
+ "x_lo": "x - x_hi, x_hi = x with the bf16 mantissa LSB cleared; built by the W BRISC into act2 per unit",
+ "landing": {
+  "tile": "dense fp32 [RH x 32], RH = 8 in the engine (16 / 32 tested in k02)",
+  "index": "tile s = K-slice s; row (j - j0) = slice s's [1x32] partial of n-tile j",
+  "row_bytes": "left = (2*(r//16))*fr*64 + (r%16)*64, right = left + fr*64, fr = min(RH, 16)",
+  "arrival": "one free-running u32 per reducer (counters[40]); each W adds the rows it sent after a write barrier",
+  "bytes": "S * RH * 128 (24 slices, RH 8: 24,576 B within c04 red_land 36,864 B)"
+ },
+ "reduce": "y = T0; y += T1 ... T(S-1), SFPU fp32 (add_binary_tile), slice order; one [RH x 32] result tile",
+ "cb_ids": {
+  "W": {
+   "act_in": 0,
+   "act2_xlo": 2,
+   "res_ring": 3,
+   "part_out": 11,
+   "ctrl": 14
+  },
+  "RED": {
+   "ctrl": 14,
+   "land": 20,
+   "out": 21
+  }
+ },
+ "noc": "W reader NCRISC on NOC0; a partner whose c04 w_pairs partner_noc is 1 runs NCRISC on NOC1 and BRISC on NOC0 (k03 measures it)",
+ "records": {
+  "op": {
+   "NOP": 0,
+   "STOP": 1,
+   "RECONFIG": 2,
+   "MV_STD": 3,
+   "MV_SPLIT": 4,
+   "MV_MHC": 5,
+   "ACT": 6,
+   "ACT_END": 7,
+   "REDUCE": 8
+  },
+  "w_words": {
+   "W_EPOCH": 20,
+   "W_EPOCH_WORD": 21,
+   "W_LAND": 22,
+   "W_SLICE": 23,
+   "W_GEOM": 24,
+   "W_RCNT": 25,
+   "W_RXY": 26,
+   "W_SOFF": 30,
+   "W_TOK": 31
+  },
+  "red_words": {
+   "R_TARGET": 20,
+   "R_CNT": 21,
+   "R_RES": 22,
+   "R_RES_BYTES": 23,
+   "R_DONE": 24
+  }
+ },
+ "mhc_fn_stream": "bf16 Fh/Fl tile pairs through res_ring (CB 3): the c04 fp32 res32 CB 5 is not used",
+ "ring": "consumption chunk = one K step of one n-tile group (ct = min(bct, J - j0) pages STD/SPLIT, 2 pages MHC), L1-contiguous: a chunk that would straddle the ring end is preceded by pad pages up to the end (producer pushes them without data, the TRISC UNPACK pops them); L1 only, the DRAM stream has no pads",
+ "counters": "zeroed by the host before a launch; targets (ring token, reducer arrivals, act epoch) are per-launch absolute values -- a persistent loop (e01) adds a per-iteration base and needs a reducer -> W landing-free credit before re-using red_land",
+ "noc_partner": "c04 w_pairs partner_noc = 1: that partner streams on NOC1 (NCRISC) and ships partials on NOC0 (BRISC); readers stream on NOC0 and ship on NOC1 (k03 measures both)"
+}

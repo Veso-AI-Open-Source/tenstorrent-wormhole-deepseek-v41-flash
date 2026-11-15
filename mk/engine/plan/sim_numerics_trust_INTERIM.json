@@ -1,0 +1,18 @@
+{
+ "_doc": "INTERIM rule-V1 trust map (q04s verifier, 2026-10-21): q04s_numerics_decisions.json over-trusted classes from K=128 cases only. Until c01b regenerates the map at real K/tile_h with >=1e4 outputs per class: ",
+ "trusted_bitexact_vs_whemu": [
+  "LoFi matmul (any weight fmt, fp32 Dst) up to K=4096",
+  "SFPU add",
+  "SFPU mul",
+  "SFPU recip",
+  "SFPU sqrt",
+  "SFPU rsqrt",
+  "SFPU copy"
+ ],
+ "untrusted_use_S_tier_tolerance": [
+  "every HiFi2 / HiFi3 fp32-Dst matmul class (whemu's Dst-add tie rule differs from ttsim; mismatches grow with K and fewer operand bits)",
+  "SFPU exp / sigmoid / silu / softplus (ulp 1-2, poly region)"
+ ],
+ "candidate_dst_rule": "(rna, rna, hup, rna) matches 361,343 / 361,344 outputs (mk/tests/q04s_dst_rule_fit.py) \u2014 to be adopted by c01b",
+ "sim_build_flags": "TT_METAL_DISABLE_SFPLOADMACRO=1; fp32 unpack-to-dest via q04_sfpu.cpp Q04_U2D=2 in sim (T082)"
+}

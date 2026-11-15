@@ -1,0 +1,90 @@
+{
+ "stage": "q01_dram_alloc",
+ "generated": "2026-10-21 07:36:25",
+ "git": "2868b43",
+ "open_config": {
+  "trace_region_size": 0,
+  "l1_small_size": 0,
+  "worker_l1_size": 1300128,
+  "fabric": "FABRIC_1D_RING",
+  "fabric_packet_bytes": 6144,
+  "num_command_queues": 1
+ },
+ "dram_unreserved_base": 2968640,
+ "num_banks": 12,
+ "bytes_per_bank": 1070773184,
+ "layout": [
+  {
+   "name": "residents",
+   "addr": 2968640,
+   "page": 2048,
+   "pages_per_bank": 71995,
+   "bytes_per_bank": 147445760,
+   "bytes_chip": 1769349120,
+   "bytes_wanted": 1769340928
+  },
+  {
+   "name": "head",
+   "addr": 150414400,
+   "page": 2048,
+   "pages_per_bank": 6734,
+   "bytes_per_bank": 13791232,
+   "bytes_chip": 165494784,
+   "bytes_wanted": 165478400
+  },
+  {
+   "name": "embed",
+   "addr": 164205632,
+   "page": 1280,
+   "pages_per_bank": 10774,
+   "bytes_per_bank": 13790720,
+   "bytes_chip": 165488640,
+   "bytes_wanted": 165478400
+  },
+  {
+   "name": "kv_1m",
+   "addr": 177996352,
+   "page": 1280,
+   "pages_per_bank": 27307,
+   "bytes_per_bank": 34952960,
+   "bytes_chip": 419435520,
+   "bytes_wanted": 419430400
+  },
+  {
+   "name": "rings_ldt_landing",
+   "addr": 212949312,
+   "page": 2048,
+   "pages_per_bank": 2442,
+   "bytes_per_bank": 5001216,
+   "bytes_chip": 60014592,
+   "bytes_wanted": 60000000
+  },
+  {
+   "name": "decode_working",
+   "addr": 217950528,
+   "page": 2048,
+   "pages_per_bank": 4070,
+   "bytes_per_bank": 8335360,
+   "bytes_chip": 100024320,
+   "bytes_wanted": 100000000
+  },
+  {
+   "name": "shared",
+   "addr": 226285888,
+   "page": 4352,
+   "pages_per_bank": 193502,
+   "bytes_per_bank": 842120704,
+   "bytes_chip": 10105448448,
+   "bytes_wanted": null
+  }
+ ],
+ "arena_top": 1068406592,
+ "headroom_bytes": 64000000,
+ "headroom_per_bank": 5333344,
+ "mx_slots": 4300,
+ "slot_rule": "slot s page p at bank offset (45 s + p // 12) x 4352 from the shared region's address (c04 mx.page_rule)",
+ "dram_alloc_bytes_chip": 12849245184,
+ "dram_capacity_bytes_chip": 12849245184,
+ "binary_bytes_chip_in_headroom": 24576,
+ "trace_bytes_chip_64_verify_launches": 36864
+}
